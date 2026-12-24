@@ -20,6 +20,14 @@ function mapMedia(row, prefix = '') {
     size: row[`${prefix}file_size`] === null ? null : Number(row[`${prefix}file_size`]),
     url: `/api/media/${id}`,
   };
+  // A video's first frame, standing in as a thumbnail.
+  if (row[`${prefix}poster`]) {
+    media.type = 'IMAGE';
+    media.mimeType = 'image/jpeg';
+    media.size = null;
+    media.url = `/api/media/${id}/poster`;
+    return media;
+  }
   // Only PDFs offer a download. Videos are stream-only by design.
   if (type === 'PDF') media.downloadUrl = `/api/media/${id}/download`;
   return media;

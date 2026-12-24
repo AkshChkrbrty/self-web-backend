@@ -29,7 +29,20 @@ function prefixed(media, prefix) {
   };
 }
 
-const thumbOf = (post) => prefixed(store.get('media_files', post.thumbnail_media_id), 'thumb_');
+/**
+ * A post's thumbnail. Without one chosen, a photo post shows its first photo,
+ * and a video post shows the first frame of its first video.
+ */
+function thumbOf(post) {
+  const chosen = store.get('media_files', post.thumbnail_media_id);
+  if (chosen) return prefixed(chosen, 'thumb_');
+  if (post.content_type === 'IMAGE' || post.content_type === 'VIDEO') {
+    const first = mediaOf(post.id).find((x) => x.media.file_type === post.content_type);
+    if (first && post.content_type === 'IMAGE') return prefixed(first.media, 'thumb_');
+    if (first) return { ...prefixed(first.media, 'thumb_'), thumb_poster: true };
+  }
+  return prefixed(null, 'thumb_');
+}
 
 /** A post as the list queries returned it: its columns, the quote text, and its thumbnail. */
 function listRow(p) {

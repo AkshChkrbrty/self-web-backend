@@ -10,6 +10,7 @@ const asyncHandler = require('../utils/asyncHandler');
 const { paramId } = require('../utils/input');
 const optionalAdmin = require('../middleware/optionalAdmin');
 const drive = require('../services/drive.service');
+const poster = require('../services/poster.service');
 
 // Pages load many images and videos make many small range requests, so media gets its own, roomier limit.
 router.use(
@@ -50,7 +51,7 @@ function serve({ download }) {
     const media = store.get('media_files', id);
     // Unknown, private and wrong-kind requests all look the same: "not found".
     if (!media) throw new AppError(404, 'File not found', 'NOT_FOUND');
-    if (!req.admin && !isPubliclyAccessible(id)) throw new AppError(404, 'File not found', 'NOT_FOUND');
+    if (!req.admin && !poster.isInternal(req) && !isPubliclyAccessible(id)) throw new AppError(404, 'File not found', 'NOT_FOUND');
     if (download && media.file_type !== 'PDF') throw new AppError(404, 'File not found', 'NOT_FOUND');
 
     res.set({
@@ -97,6 +98,29 @@ function serve({ download }) {
 
 // GET /api/media/:id            show or stream the file (images, videos, PDFs)
 router.get('/:id', serve({ download: false }));
+// GET /api/media/:id/poster     the first frame of a video, as a JPEG (used as its thumbnail)
+router.get(
+  '/:id/poster',
+  asyncHandler(async (req, res) => {
+    const id = paramId(req.params.id);
+    const media = store.get('media_files', id);
+    if (!media || media.file_type !== 'VIDEO') throw new AppError(404, 'File not found', 'NOT_FOUND');
+    if (!req.admin && !isPubliclyAccessible(id)) throw new AppError(404, 'File not found', 'NOT_FOUND');
+    let jpeg;
+    try {
+      jpeg = await poster.posterFor(media);
+    } catch (err) {
+      console.error(err.message);
+      throw new AppError(404, 'No thumbnail for this video', 'NOT_FOUND');
+    }
+    res.set({
+      'Content-Type': 'image/jpeg',
+      'Content-Length': String(jpeg.length),
+      'Cache-Control': req.admin ? 'private, no-store' : 'public, max-age=86400',
+    });
+    return res.end(jpeg);
+  })
+);
 // GET /api/media/:id/download   PDFs only. Videos and images have no download route by design.
 router.get('/:id/download', serve({ download: true }));
 
