@@ -1,0 +1,44 @@
+# Render "Blueprint": tells Render how to run the backend.
+# Values marked "sync: false" are secrets: Render asks you for them when you create the service,
+# so they never go into Git.
+services:
+  - type: web
+    name: world-of-akash-api
+    runtime: node
+    region: singapore          # closest Render region to India
+    plan: free
+    buildCommand: npm install --omit=dev --no-audit --no-fund
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      - key: TRUST_PROXY       # Render sits one proxy in front, so rate limits see each visitor's own address
+        value: "1"
+      - key: JWT_EXPIRES_IN
+        value: 12h
+      - key: JWT_SECRET        # Render invents a long random secret for you
+        generateValue: true
+      - key: DB_SSL            # the online database requires an encrypted connection
+        value: "1"
+      - key: DB_HOST
+        sync: false
+      - key: DB_PORT
+        sync: false
+      - key: DB_USER
+        sync: false
+      - key: DB_PASSWORD
+        sync: false
+      - key: DB_NAME
+        sync: false
+      - key: GOOGLE_API_KEY
+        sync: false
+      - key: CORS_ORIGINS      # your website(s), comma separated, no trailing slash
+        sync: false
+      - key: PUBLIC_URL        # this API's own address on Render, no trailing slash
+        sync: false
+      - key: SITE_URL          # your public website's address, no trailing slash
+        sync: false
