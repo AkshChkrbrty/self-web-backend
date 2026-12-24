@@ -15,6 +15,7 @@ async function start() {
   const server = app.listen(env.port, () => {
     console.log(`API running on http://localhost:${env.port}/api  [${env.nodeEnv}]`);
   });
+  require('./services/notify.service').startNotifier();
 
   // Big uploads take a while. Node's default gives up on a request after 5 minutes.
   server.requestTimeout = 60 * 60 * 1000;

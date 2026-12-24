@@ -1,5 +1,16 @@
 'use strict';
 const router = require('express').Router();
+const { announceNewPosts } = require('../services/notify.service');
+
+// After any successful change to a post, announce posts that just went public.
+router.use((req, res, next) => {
+  if (req.method !== 'GET') {
+    res.on('finish', () => {
+      if (res.statusCode < 400) announceNewPosts();
+    });
+  }
+  next();
+});
 const asyncHandler = require('../utils/asyncHandler');
 const { intParam, badRequest } = require('../utils/validators');
 const { paramId, requireObject, has } = require('../utils/input');
