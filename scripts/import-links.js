@@ -20,7 +20,7 @@ const path = require('path');
 const ExcelJS = require('exceljs');
 
 const env = require('../src/config/env');
-const { query, pool } = require('../src/config/db');
+const store = require('../src/config/store');
 const drive = require('../src/services/drive.service');
 const mediaSvc = require('../src/services/adminMedia.service');
 const postsSvc = require('../src/services/adminPosts.service');
@@ -117,7 +117,7 @@ async function categoryIds(names) {
   for (const name of names) {
     const key = name.toLowerCase();
     if (!categoryCache.has(key)) {
-      const found = (await query('SELECT id FROM categories WHERE LOWER(name) = ? OR slug = ?', [key, slugify(name)]))[0];
+      const found = store.find('categories', (c) => String(c.name).toLowerCase() === key || c.slug === slugify(name));
       if (found) categoryCache.set(key, found.id);
       else if (DRY) categoryCache.set(key, null);
       else categoryCache.set(key, (await categoriesSvc.create({ name })).id);
@@ -175,9 +175,11 @@ async function processRow(r) {
   const description = r.description ? String(r.description).slice(0, 500) : undefined;
 
   const existing = media.id
-    ? (await query(
-        `SELECT p.id FROM posts p JOIN post_media pm ON pm.post_id = p.id
-          WHERE pm.media_id = ? AND p.content_type = ? ORDER BY p.id LIMIT 1`, [media.id, contentType]))[0]
+    ? store
+        .where('post_media', (pm) => pm.media_id === media.id)
+        .map((pm) => store.get('posts', pm.post_id))
+        .filter((p) => p && p.content_type === contentType)
+        .sort((a, b) => a.id - b.id)[0] || null
     : null;
 
   if (existing) {
@@ -208,6 +210,7 @@ async function processRow(r) {
 async function main() {
   if (!file) throw new Error('Give the spreadsheet file, for example:\n  npm run import-links -- my-videos.xlsx');
   if (!env.google.canRead) throw new Error('Set GOOGLE_API_KEY in .env first (see README, "Link mode").');
+  await store.load();
 
   const rows = await readRows(path.resolve(file));
   console.log(`${DRY ? '[dry run, nothing will be saved] ' : ''}Reading ${rows.length} row(s) from ${path.basename(file)}\n`);
@@ -234,4 +237,4 @@ main()
     console.error(`\nProblem: ${err.message}`);
     process.exitCode = 1;
   })
-  .finally(() => pool.end());
+  .finally(() => process.exit());

@@ -4,7 +4,7 @@ const rateLimit = require('express-rate-limit');
 const bcrypt = require('bcryptjs');
 
 const env = require('../config/env');
-const { query } = require('../config/db');
+const store = require('../config/store');
 const AppError = require('../utils/AppError');
 const asyncHandler = require('../utils/asyncHandler');
 const requireAdmin = require('../middleware/requireAdmin');
@@ -39,7 +39,7 @@ router.post(
       throw new AppError(401, 'Invalid username or password', 'INVALID_CREDENTIALS');
     }
 
-    await query('UPDATE admins SET last_login = UTC_TIMESTAMP() WHERE id = ?', [admin.id]);
+    await store.tx((t) => t.update('admins', admin.id, { last_login: new Date(), updated_at: admin.updated_at }));
 
     res.json({
       success: true,
@@ -71,11 +71,12 @@ router.post(
     if (problem) throw badRequest(problem);
     if (newPassword === currentPassword) throw badRequest('New password must be different from the current one');
 
-    const rows = await query('SELECT password_hash FROM admins WHERE id = ?', [req.admin.id]);
-    const ok = await bcrypt.compare(currentPassword, rows[0].password_hash);
+    const row = store.get('admins', req.admin.id);
+    const ok = await bcrypt.compare(currentPassword, row.password_hash);
     if (!ok) throw new AppError(401, 'Current password is incorrect', 'INVALID_CREDENTIALS');
 
-    await query('UPDATE admins SET password_hash = ? WHERE id = ?', [await hashPassword(newPassword), req.admin.id]);
+    const hash = await hashPassword(newPassword);
+    await store.tx((t) => t.update('admins', req.admin.id, { password_hash: hash }));
     res.json({ success: true, data: { message: 'Password changed' } });
   })
 );

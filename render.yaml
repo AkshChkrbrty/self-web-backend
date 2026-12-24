@@ -22,17 +22,7 @@ services:
         value: 12h
       - key: JWT_SECRET        # Render invents a long random secret for you
         generateValue: true
-      - key: DB_SSL            # the online database requires an encrypted connection
-        value: "1"
-      - key: DB_HOST
-        sync: false
-      - key: DB_PORT
-        sync: false
-      - key: DB_USER
-        sync: false
-      - key: DB_PASSWORD
-        sync: false
-      - key: DB_NAME
+      - key: FIREBASE_SERVICE_ACCOUNT   # the whole Firebase service-account key file (.json), pasted as the value
         sync: false
       - key: GOOGLE_API_KEY
         sync: false

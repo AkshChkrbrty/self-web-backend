@@ -2,7 +2,18 @@
 
 Building the Flutter apps? Read **FRONTEND_API_GUIDE.md** first.
 
-Node.js + Express API for "Welcome to the World of Akash". Uses the `world_of_akash` MySQL database.
+Node.js + Express API for "Welcome to the World of Akash". Data lives in **Google Firestore** (Firebase, free plan).
+
+## Firebase setup (once)
+1. In the [Firebase console](https://console.firebase.google.com) create a project, then **Build → Firestore Database → Create database** (production mode, a region near you, e.g. `asia-south1` Mumbai).
+2. **Project settings (gear) → Service accounts → Generate new private key.** This downloads a `.json` key. Keep it private: it gives full access to your data. Never put it in Git.
+3. On your PC: set `FIREBASE_KEY_FILE=` in `.env` to that file's path. On Render: paste the whole file's contents as `FIREBASE_SERVICE_ACCOUNT`.
+4. Copy your existing MySQL data across once: `npm run migrate -- --yes` (reads the `DB_*` settings).
+5. No admin yet? `npm run create-admin`.
+
+How it works: the server reads all documents once at startup and keeps them in memory, writes every change straight to Firestore, and checks once a minute whether a script changed data elsewhere. A personal site stays far inside Firestore's free daily quota.
+
+> Sections below that mention MySQL describe the old setup; the API itself is unchanged.
 
 ## Run it
 

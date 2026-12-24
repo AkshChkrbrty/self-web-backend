@@ -1,12 +1,12 @@
 'use strict';
 const router = require('express').Router();
 const asyncHandler = require('../utils/asyncHandler');
-const { checkConnection } = require('../config/db');
+const store = require('../config/store');
 
 router.get(
   '/',
   asyncHandler(async (req, res) => {
-    await checkConnection();
+    await store.ping();
     res.json({ success: true, data: { status: 'ok', database: 'connected', time: new Date().toISOString() } });
   })
 );

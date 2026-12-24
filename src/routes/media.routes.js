@@ -3,7 +3,8 @@ const router = require('express').Router();
 const rateLimit = require('express-rate-limit');
 const { Readable, pipeline } = require('stream');
 
-const { query } = require('../config/db');
+const store = require('../config/store');
+const { publicPosts } = require('../services/public.service');
 const AppError = require('../utils/AppError');
 const asyncHandler = require('../utils/asyncHandler');
 const { paramId } = require('../utils/input');
@@ -26,17 +27,14 @@ router.use(optionalAdmin);
  * Visitors may only fetch a file that belongs to something public: a published post
  * (attached file or thumbnail), a link thumbnail of a published post, or an active category cover.
  */
-async function isPubliclyAccessible(id) {
-  const rows = await query(
-    `SELECT (
-        EXISTS (SELECT 1 FROM post_media pm JOIN v_public_posts p ON p.id = pm.post_id WHERE pm.media_id = ?)
-     OR EXISTS (SELECT 1 FROM v_public_posts p WHERE p.thumbnail_media_id = ?)
-     OR EXISTS (SELECT 1 FROM external_links el JOIN v_public_posts p ON p.id = el.post_id WHERE el.thumbnail_media_id = ?)
-     OR EXISTS (SELECT 1 FROM v_public_categories c WHERE c.cover_media_id = ?)
-     ) AS ok`,
-    [id, id, id, id]
+function isPubliclyAccessible(id) {
+  const visible = new Set(publicPosts().map((p) => p.id));
+  return (
+    store.where('post_media', (pm) => pm.media_id === id && visible.has(pm.post_id)).length > 0 ||
+    publicPosts().some((p) => p.thumbnail_media_id === id) ||
+    store.where('external_links', (el) => el.thumbnail_media_id === id && visible.has(el.post_id)).length > 0 ||
+    store.where('categories', (c) => c.is_active && c.cover_media_id === id).length > 0
   );
-  return Boolean(rows[0].ok);
 }
 
 /** Safe value for the filename part of Content-Disposition (RFC 5987). */
@@ -49,14 +47,10 @@ function dispositionName(name) {
 function serve({ download }) {
   return asyncHandler(async (req, res) => {
     const id = paramId(req.params.id);
-    const rows = await query(
-      'SELECT id, drive_file_id, file_name, mime_type, file_type, file_size FROM media_files WHERE id = ?',
-      [id]
-    );
-    const media = rows[0];
+    const media = store.get('media_files', id);
     // Unknown, private and wrong-kind requests all look the same: "not found".
     if (!media) throw new AppError(404, 'File not found', 'NOT_FOUND');
-    if (!req.admin && !(await isPubliclyAccessible(id))) throw new AppError(404, 'File not found', 'NOT_FOUND');
+    if (!req.admin && !isPubliclyAccessible(id)) throw new AppError(404, 'File not found', 'NOT_FOUND');
     if (download && media.file_type !== 'PDF') throw new AppError(404, 'File not found', 'NOT_FOUND');
 
     res.set({
@@ -70,7 +64,7 @@ function serve({ download }) {
     });
 
     if (req.method === 'HEAD') {
-      if (media.file_size !== null) res.set('Content-Length', String(media.file_size));
+      if (media.file_size !== null && media.file_size !== undefined) res.set('Content-Length', String(media.file_size));
       return res.status(200).end();
     }
 

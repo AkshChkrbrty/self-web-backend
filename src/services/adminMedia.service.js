@@ -1,5 +1,5 @@
 'use strict';
-const { query } = require('../config/db');
+const store = require('../config/store');
 const AppError = require('../utils/AppError');
 const { badRequest } = require('../utils/validators');
 const input = require('../utils/input');
@@ -20,11 +20,17 @@ function typeFromMime(mime) {
   return 'OTHER';
 }
 
-const USAGE_SQL = `
-  (SELECT COUNT(*) FROM post_media pm WHERE pm.media_id = m.id) AS in_posts,
-  (SELECT COUNT(*) FROM posts p WHERE p.thumbnail_media_id = m.id) AS as_thumbnail,
-  (SELECT COUNT(*) FROM categories c WHERE c.cover_media_id = m.id) AS as_cover,
-  (SELECT COUNT(*) FROM external_links e WHERE e.thumbnail_media_id = m.id) AS as_link_thumbnail`;
+/** How many posts, thumbnails and covers use this file. */
+function usage(id) {
+  return {
+    in_posts: store.where('post_media', (pm) => pm.media_id === id).length,
+    as_thumbnail: store.where('posts', (p) => p.thumbnail_media_id === id).length,
+    as_cover: store.where('categories', (c) => c.cover_media_id === id).length,
+    as_link_thumbnail: store.where('external_links', (e) => e.thumbnail_media_id === id).length,
+  };
+}
+
+const withUsage = (m) => ({ ...m, ...usage(m.id) });
 
 function map(row) {
   return {
@@ -33,7 +39,7 @@ function map(row) {
     fileName: row.file_name,
     mimeType: row.mime_type,
     type: row.file_type,
-    size: row.file_size === null ? null : Number(row.file_size),
+    size: row.file_size === null || row.file_size === undefined ? null : Number(row.file_size),
     description: row.description || null,
     storageProvider: row.storage_provider,
     usage: {
@@ -47,30 +53,24 @@ function map(row) {
   };
 }
 
-const escapeLike = (s) => s.replace(/[\\%_]/g, '\\$&');
-
 async function list({ type, q, page, limit }) {
-  const where = [];
-  const params = [];
-  if (type) { where.push('m.file_type = ?'); params.push(type); }
-  if (q) { where.push('m.file_name LIKE ?'); params.push(`%${escapeLike(q)}%`); }
-  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const needle = q ? q.toLowerCase() : null;
+  const rows = store
+    .where('media_files', (m) => (!type || m.file_type === type) && (!needle || String(m.file_name).toLowerCase().includes(needle)))
+    .sort((a, b) => b.id - a.id);
+  const total = rows.length;
   const offset = (page - 1) * limit;
-  const [countRows, rows] = await Promise.all([
-    query(`SELECT COUNT(*) AS total FROM media_files m ${whereSql}`, params),
-    query(`SELECT m.*, ${USAGE_SQL} FROM media_files m ${whereSql} ORDER BY m.id DESC LIMIT ${limit} OFFSET ${offset}`, params),
-  ]);
-  const total = Number(countRows[0].total);
-  return { items: rows.map(map), meta: { page, limit, total, totalPages: Math.ceil(total / limit) } };
+  const items = rows.slice(offset, offset + limit).map((m) => map(withUsage(m)));
+  return { items, meta: { page, limit, total, totalPages: Math.ceil(total / limit) } };
 }
 
 async function get(id) {
-  const rows = await query(`SELECT m.*, ${USAGE_SQL} FROM media_files m WHERE m.id = ?`, [id]);
-  if (!rows[0]) throw new AppError(404, 'Media file not found', 'NOT_FOUND');
-  return map(rows[0]);
+  const m = store.get('media_files', id);
+  if (!m) throw new AppError(404, 'Media file not found', 'NOT_FOUND');
+  return map(withUsage(m));
 }
 
-/** Registers a file that already exists in Google Drive. (Uploading arrives in step 5.) */
+/** Registers a file that already exists in Google Drive. */
 async function register(body) {
   input.requireObject(body);
   const driveFileId = input.readString(body, 'driveFileId', { max: 255, required: true });
@@ -82,25 +82,30 @@ async function register(body) {
   const fileSize = input.readInt(body, 'fileSize', { min: 0, max: Number.MAX_SAFE_INTEGER });
   const description = input.readString(body, 'description', { max: 500, nullable: true });
 
-  const res = await query(
-    `INSERT INTO media_files (drive_file_id, file_name, mime_type, file_type, file_size, description, storage_provider)
-     VALUES (?, ?, ?, ?, ?, ?, 'GOOGLE_DRIVE')`,
-    [driveFileId, fileName, mimeType.toLowerCase(), fileType, fileSize ?? null, description ?? null]
+  const id = await store.tx((t) =>
+    t.insert('media_files', {
+      drive_file_id: driveFileId,
+      file_name: fileName,
+      mime_type: mimeType.toLowerCase(),
+      file_type: fileType,
+      file_size: fileSize ?? null,
+      description: description ?? null,
+      storage_provider: 'GOOGLE_DRIVE',
+    })
   );
-  return get(res.insertId);
+  return get(id);
 }
 
 async function update(id, body) {
   input.requireObject(body);
   const fileName = input.readString(body, 'fileName', { max: 255 });
   const description = input.readString(body, 'description', { max: 500, nullable: true });
-  const sets = [];
-  const params = [];
-  if (fileName !== undefined) { sets.push('file_name = ?'); params.push(fileName); }
-  if (description !== undefined) { sets.push('description = ?'); params.push(description); }
-  if (!sets.length) throw badRequest('Nothing to update (only fileName and description can be changed)');
-  const res = await query(`UPDATE media_files SET ${sets.join(', ')} WHERE id = ?`, [...params, id]);
-  if (!res.affectedRows) throw new AppError(404, 'Media file not found', 'NOT_FOUND');
+  const patch = {};
+  if (fileName !== undefined) patch.file_name = fileName;
+  if (description !== undefined) patch.description = description;
+  if (!Object.keys(patch).length) throw badRequest('Nothing to update (only fileName and description can be changed)');
+  const found = await store.tx((t) => t.update('media_files', id, patch));
+  if (!found) throw new AppError(404, 'Media file not found', 'NOT_FOUND');
   return get(id);
 }
 
@@ -113,16 +118,13 @@ async function remove(id) {
     err.usage = u;
     throw err;
   }
-  await query('DELETE FROM media_files WHERE id = ?', [id]);
+  await store.tx((t) => t.remove('media_files', id));
   return { deleted: true, note: 'The file in Google Drive was not deleted' };
 }
 
 async function findByDriveId(fileId) {
-  const rows = await query(
-    `SELECT m.*, ${USAGE_SQL} FROM media_files m WHERE m.storage_provider = 'GOOGLE_DRIVE' AND m.drive_file_id = ?`,
-    [fileId]
-  );
-  return rows[0] ? map(rows[0]) : null;
+  const m = store.find('media_files', (x) => x.storage_provider === 'GOOGLE_DRIVE' && x.drive_file_id === fileId);
+  return m ? map(withUsage(m)) : null;
 }
 
 /** Looks the file up in Google Drive, checks it, and registers it. This is what pasting a link does. */

@@ -39,16 +39,14 @@ const env = {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean),
+  // Only the one-time scripts/migrate-mysql-to-firestore.js still reads these.
   db: {
     host: process.env.DB_HOST || '127.0.0.1',
     port: parseInt(process.env.DB_PORT || '3306', 10),
-    user: required('DB_USER'),
+    user: process.env.DB_USER || '',
     password: process.env.DB_PASSWORD || '',
     database: process.env.DB_NAME || 'world_of_akash',
-    // Use TLS for any database that is not on this machine (most cloud hosts require it).
     ssl: process.env.DB_SSL === '1',
-    // Local development only: lets MySQL 8's default password method work over a
-    // plain localhost connection. Never enable this for a remote database.
     allowPublicKeyRetrieval: process.env.DB_ALLOW_PUBLIC_KEY_RETRIEVAL === '1',
   },
 };

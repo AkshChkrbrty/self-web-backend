@@ -1,10 +1,10 @@
 'use strict';
-const { query, withTransaction } = require('../config/db');
+const store = require('../config/store');
 const AppError = require('../utils/AppError');
 const { badRequest, isValidSlug } = require('../utils/validators');
 const input = require('../utils/input');
 const { mapMedia } = require('../utils/mappers');
-const { THUMB_COLS } = require('./public.service');
+const { prefixed, mediaOf, linkOf } = require('./public.service');
 const mediaSvc = require('./adminMedia.service');
 const { parseDriveLink } = require('../utils/driveLink');
 
@@ -119,15 +119,11 @@ async function resolveLinks(d) {
 
 // --------------------------------------------------------------- validation
 
-async function checkMedia(conn, ids, postType) {
+function checkMedia(t, ids, postType) {
   if (!ids.length) return [];
   const allowed = MEDIA_RULES[postType];
-  const [rows] = await conn.execute(
-    `SELECT id, file_type FROM media_files WHERE id IN (${ids.map(() => '?').join(',')})`,
-    ids
-  );
-  const typeById = new Map(rows.map((r) => [r.id, r.file_type]));
-  const missing = ids.filter((id) => !typeById.has(id));
+  const typeById = new Map(ids.map((id) => [id, t.get('media_files', id)?.file_type]));
+  const missing = ids.filter((id) => !typeById.get(id));
   if (missing.length) throw badRequest(`Media file(s) not found: ${missing.join(', ')}`);
   const wrong = ids.filter((id) => !allowed.includes(typeById.get(id)));
   if (wrong.length) {
@@ -140,20 +136,14 @@ async function checkMedia(conn, ids, postType) {
   return ids.map((id) => typeById.get(id));
 }
 
-async function checkThumbnail(conn, id) {
-  const [rows] = await conn.execute('SELECT file_type FROM media_files WHERE id = ?', [id]);
-  if (!rows[0]) throw badRequest(`Thumbnail media file ${id} not found`);
-  if (rows[0].file_type !== 'IMAGE') throw badRequest('A thumbnail must be an image file');
+function checkThumbnail(t, id) {
+  const m = t.get('media_files', id);
+  if (!m) throw badRequest(`Thumbnail media file ${id} not found`);
+  if (m.file_type !== 'IMAGE') throw badRequest('A thumbnail must be an image file');
 }
 
-async function checkCategories(conn, ids) {
-  if (!ids.length) return;
-  const [rows] = await conn.execute(
-    `SELECT id FROM categories WHERE id IN (${ids.map(() => '?').join(',')})`,
-    ids
-  );
-  const found = new Set(rows.map((r) => r.id));
-  const missing = ids.filter((id) => !found.has(id));
+function checkCategories(t, ids) {
+  const missing = ids.filter((id) => !t.get('categories', id));
   if (missing.length) throw badRequest(`Category id(s) not found: ${missing.join(', ')}`);
 }
 
@@ -170,48 +160,46 @@ function assertPublishable({ type, content, mediaCount, hasLink }) {
 
 // ---------------------------------------------------------------- relations
 
-async function replaceCategories(conn, postId, ids) {
-  await conn.execute('DELETE FROM post_categories WHERE post_id = ?', [postId]);
-  if (ids.length) await conn.query('INSERT INTO post_categories (post_id, category_id) VALUES ?', [ids.map((c) => [postId, c])]);
+function replaceCategories(t, postId, ids) {
+  for (const pc of t.where('post_categories', (x) => x.post_id === postId)) t.remove('post_categories', pc.id);
+  for (const c of ids) t.insert('post_categories', { post_id: postId, category_id: c });
 }
 
-async function replaceMedia(conn, postId, ids) {
-  await conn.execute('DELETE FROM post_media WHERE post_id = ?', [postId]);
-  if (ids.length) await conn.query('INSERT INTO post_media (post_id, media_id, display_order) VALUES ?', [ids.map((m, i) => [postId, m, i + 1])]);
+function replaceMedia(t, postId, ids) {
+  for (const pm of t.where('post_media', (x) => x.post_id === postId)) t.remove('post_media', pm.id);
+  ids.forEach((m, i) => t.insert('post_media', { post_id: postId, media_id: m, display_order: i + 1 }));
 }
 
-async function saveLink(conn, postId, link) {
+function saveLink(t, postId, link) {
+  const existing = t.where('external_links', (x) => x.post_id === postId)[0];
   if (link === null) {
-    await conn.execute('DELETE FROM external_links WHERE post_id = ?', [postId]);
+    if (existing) t.remove('external_links', existing.id);
     return;
   }
-  await conn.execute(
-    `INSERT INTO external_links (post_id, destination_url, link_title, link_description, thumbnail_media_id)
-     VALUES (?, ?, ?, ?, ?) AS new
-     ON DUPLICATE KEY UPDATE destination_url = new.destination_url, link_title = new.link_title,
-       link_description = new.link_description, thumbnail_media_id = new.thumbnail_media_id`,
-    [postId, link.url, link.title, link.description, link.thumbnailMediaId]
-  );
+  const row = {
+    post_id: postId,
+    destination_url: link.url,
+    link_title: link.title,
+    link_description: link.description,
+    thumbnail_media_id: link.thumbnailMediaId,
+  };
+  if (existing) t.update('external_links', existing.id, row);
+  else t.insert('external_links', row);
 }
 
 // -------------------------------------------------------------------- reads
 
-async function attachCategories(items) {
-  if (!items.length) return items;
-  const ids = items.map((i) => i.id);
-  const rows = await query(
-    `SELECT pc.post_id, c.id, c.name, c.slug, c.is_active
-       FROM post_categories pc JOIN categories c ON c.id = pc.category_id
-      WHERE pc.post_id IN (${ids.map(() => '?').join(',')})
-      ORDER BY c.display_order ASC, c.name ASC`,
-    ids
-  );
-  const byPost = new Map();
-  for (const r of rows) {
-    if (!byPost.has(r.post_id)) byPost.set(r.post_id, []);
-    byPost.get(r.post_id).push({ id: r.id, name: r.name, slug: r.slug, isActive: Boolean(r.is_active) });
+const byCategoryOrder = (a, b) => (a.display_order || 0) - (b.display_order || 0) || String(a.name).localeCompare(String(b.name));
+
+function attachCategories(items) {
+  for (const item of items) {
+    item.categories = store
+      .where('post_categories', (pc) => pc.post_id === item.id)
+      .map((pc) => store.get('categories', pc.category_id))
+      .filter(Boolean)
+      .sort(byCategoryOrder)
+      .map((c) => ({ id: c.id, name: c.name, slug: c.slug, isActive: Boolean(c.is_active) }));
   }
-  for (const item of items) item.categories = byPost.get(item.id) || [];
   return items;
 }
 
@@ -224,81 +212,45 @@ function mapSummary(row) {
     status: row.status,
     excerpt: row.excerpt || null,
     isFeatured: Boolean(row.is_featured),
-    displayOrder: row.display_order,
-    publishedAt: row.published_at,
+    displayOrder: row.display_order ?? 0,
+    publishedAt: row.published_at ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     thumbnail: mapMedia(row, 'thumb_'),
   };
 }
 
-async function getAdminPost(id) {
-  const rows = await query(
-    `SELECT p.*, ${THUMB_COLS} FROM posts p
-       LEFT JOIN media_files t ON t.id = p.thumbnail_media_id WHERE p.id = ?`,
-    [id]
-  );
-  if (!rows[0]) throw new AppError(404, 'Post not found', 'NOT_FOUND');
-  const post = mapSummary(rows[0]);
-  post.content = rows[0].content;
+const withThumb = (p) => ({ ...p, ...prefixed(store.get('media_files', p.thumbnail_media_id), 'thumb_') });
 
-  const [mediaRows, linkRows] = await Promise.all([
-    query(
-      `SELECT m.id, m.file_type, m.mime_type, m.file_name, m.description, m.file_size, pm.display_order
-         FROM post_media pm JOIN media_files m ON m.id = pm.media_id
-        WHERE pm.post_id = ? ORDER BY pm.display_order ASC, pm.id ASC`,
-      [id]
-    ),
-    query(
-      `SELECT el.destination_url, el.link_title, el.link_description,
-              t.id AS thumb_id, t.file_type AS thumb_file_type, t.mime_type AS thumb_mime_type,
-              t.file_name AS thumb_file_name, t.description AS thumb_description, t.file_size AS thumb_file_size
-         FROM external_links el LEFT JOIN media_files t ON t.id = el.thumbnail_media_id
-        WHERE el.post_id = ?`,
-      [id]
-    ),
-  ]);
-  post.media = mediaRows.map((m) => ({ ...mapMedia(m), displayOrder: m.display_order }));
-  post.link = linkRows[0]
-    ? {
-        url: linkRows[0].destination_url,
-        title: linkRows[0].link_title,
-        description: linkRows[0].link_description || null,
-        thumbnail: mapMedia(linkRows[0], 'thumb_'),
-      }
-    : null;
-  await attachCategories([post]);
+async function getAdminPost(id) {
+  const row = store.get('posts', id);
+  if (!row) throw new AppError(404, 'Post not found', 'NOT_FOUND');
+  const post = mapSummary(withThumb(row));
+  post.content = row.content ?? null;
+  post.media = mediaOf(row.id).map(({ pm, media }) => ({ ...mapMedia(media), displayOrder: pm.display_order }));
+  post.link = linkOf(row.id);
+  attachCategories([post]);
   return post;
 }
 
-const escapeLike = (s) => s.replace(/[\\%_]/g, '\\$&');
-
 async function listAdminPosts({ status, type, categoryId, q, page, limit }) {
-  const where = [];
-  const params = [];
-  let join = '';
-  if (categoryId) {
-    join = 'JOIN post_categories pc ON pc.post_id = p.id AND pc.category_id = ?';
-    params.push(categoryId);
-  }
-  if (status) { where.push('p.status = ?'); params.push(status); }
-  if (type) { where.push('p.content_type = ?'); params.push(type); }
-  if (q) { where.push('p.title LIKE ?'); params.push(`%${escapeLike(q)}%`); }
-  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
-  const offset = (page - 1) * limit; // integers validated by the route
-
-  const [countRows, rows] = await Promise.all([
-    query(`SELECT COUNT(*) AS total FROM posts p ${join} ${whereSql}`, params),
-    query(
-      `SELECT p.id, p.title, p.slug, p.content_type, p.status, p.excerpt, p.is_featured, p.display_order,
-              p.published_at, p.created_at, p.updated_at, ${THUMB_COLS}
-         FROM posts p ${join} LEFT JOIN media_files t ON t.id = p.thumbnail_media_id ${whereSql}
-        ORDER BY p.updated_at DESC, p.id DESC LIMIT ${limit} OFFSET ${offset}`,
-      params
-    ),
-  ]);
-  const total = Number(countRows[0].total);
-  const items = await attachCategories(rows.map(mapSummary));
+  const needle = q ? q.toLowerCase() : null;
+  const inCat = categoryId
+    ? new Set(store.where('post_categories', (pc) => pc.category_id === categoryId).map((pc) => pc.post_id))
+    : null;
+  const rows = store
+    .where(
+      'posts',
+      (p) =>
+        (!inCat || inCat.has(p.id)) &&
+        (!status || p.status === status) &&
+        (!type || p.content_type === type) &&
+        (!needle || String(p.title).toLowerCase().includes(needle))
+    )
+    .sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at) || b.id - a.id);
+  const total = rows.length;
+  const offset = (page - 1) * limit;
+  const items = attachCategories(rows.slice(offset, offset + limit).map((p) => mapSummary(withThumb(p))));
   return { items, meta: { page, limit, total, totalPages: Math.ceil(total / limit) } };
 }
 
@@ -307,18 +259,18 @@ async function listAdminPosts({ status, type, categoryId, q, page, limit }) {
 async function createPost(body) {
   const d = parsePostBody(body, { creating: true });
   await resolveLinks(d);
-  const id = await withTransaction(async (conn) => {
+  const id = await store.tx((t) => {
     const type = d.contentType;
     const status = d.status || 'DRAFT';
-    const slug = d.slug || (await input.uniqueSlug(conn, 'posts', input.slugify(d.title) || 'post'));
+    const slug = d.slug || input.uniqueSlug(t, 'posts', input.slugify(d.title) || 'post');
 
     const mediaIds = d.mediaIds || [];
-    await checkMedia(conn, mediaIds, type);
-    if (d.thumbnailMediaId) await checkThumbnail(conn, d.thumbnailMediaId);
-    if (d.categoryIds) await checkCategories(conn, d.categoryIds);
+    checkMedia(t, mediaIds, type);
+    if (d.thumbnailMediaId) checkThumbnail(t, d.thumbnailMediaId);
+    if (d.categoryIds) checkCategories(t, d.categoryIds);
     if (d.link) {
       if (type !== 'EXTERNAL_LINK') throw badRequest('Only EXTERNAL_LINK posts can have a link');
-      if (d.link.thumbnailMediaId) await checkThumbnail(conn, d.link.thumbnailMediaId);
+      if (d.link.thumbnailMediaId) checkThumbnail(t, d.link.thumbnailMediaId);
     }
 
     let publishedAt = d.publishedAt || null;
@@ -327,17 +279,21 @@ async function createPost(body) {
       assertPublishable({ type, content: d.content, mediaCount: mediaIds.length, hasLink: Boolean(d.link) });
     }
 
-    const [res] = await conn.execute(
-      `INSERT INTO posts (title, slug, content_type, excerpt, content, thumbnail_media_id,
-                          status, is_featured, display_order, published_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [d.title, slug, type, d.excerpt ?? null, d.content ?? null, d.thumbnailMediaId ?? null,
-       status, d.isFeatured ? 1 : 0, d.displayOrder ?? 0, publishedAt]
-    );
-    const postId = res.insertId;
-    if (d.categoryIds && d.categoryIds.length) await replaceCategories(conn, postId, d.categoryIds);
-    if (mediaIds.length) await replaceMedia(conn, postId, mediaIds);
-    if (d.link) await saveLink(conn, postId, d.link);
+    const postId = t.insert('posts', {
+      title: d.title,
+      slug,
+      content_type: type,
+      excerpt: d.excerpt ?? null,
+      content: d.content ?? null,
+      thumbnail_media_id: d.thumbnailMediaId ?? null,
+      status,
+      is_featured: d.isFeatured ? 1 : 0,
+      display_order: d.displayOrder ?? 0,
+      published_at: publishedAt,
+    });
+    if (d.categoryIds && d.categoryIds.length) replaceCategories(t, postId, d.categoryIds);
+    if (mediaIds.length) replaceMedia(t, postId, mediaIds);
+    if (d.link) saveLink(t, postId, d.link);
     return postId;
   });
   return getAdminPost(id);
@@ -346,9 +302,8 @@ async function createPost(body) {
 async function updatePost(id, body) {
   const d = parsePostBody(body, { creating: false });
   await resolveLinks(d);
-  await withTransaction(async (conn) => {
-    const [rows] = await conn.execute('SELECT * FROM posts WHERE id = ? FOR UPDATE', [id]);
-    const row = rows[0];
+  await store.tx((t) => {
+    const row = t.get('posts', id);
     if (!row) throw new AppError(404, 'Post not found', 'NOT_FOUND');
 
     if (d.contentType !== undefined && d.contentType !== row.content_type) {
@@ -359,23 +314,21 @@ async function updatePost(id, body) {
 
     let mediaCount;
     if (d.mediaIds !== undefined) {
-      await checkMedia(conn, d.mediaIds, type);
+      checkMedia(t, d.mediaIds, type);
       mediaCount = d.mediaIds.length;
     } else {
-      const [c] = await conn.execute('SELECT COUNT(*) AS n FROM post_media WHERE post_id = ?', [id]);
-      mediaCount = Number(c[0].n);
+      mediaCount = t.where('post_media', (pm) => pm.post_id === row.id).length;
     }
-    if (d.thumbnailMediaId) await checkThumbnail(conn, d.thumbnailMediaId);
-    if (d.categoryIds) await checkCategories(conn, d.categoryIds);
+    if (d.thumbnailMediaId) checkThumbnail(t, d.thumbnailMediaId);
+    if (d.categoryIds) checkCategories(t, d.categoryIds);
 
     let hasLink;
     if (d.link !== undefined) {
       if (d.link !== null && type !== 'EXTERNAL_LINK') throw badRequest('Only EXTERNAL_LINK posts can have a link');
-      if (d.link && d.link.thumbnailMediaId) await checkThumbnail(conn, d.link.thumbnailMediaId);
+      if (d.link && d.link.thumbnailMediaId) checkThumbnail(t, d.link.thumbnailMediaId);
       hasLink = d.link !== null;
     } else {
-      const [c] = await conn.execute('SELECT COUNT(*) AS n FROM external_links WHERE post_id = ?', [id]);
-      hasLink = Number(c[0].n) > 0;
+      hasLink = t.where('external_links', (el) => el.post_id === row.id).length > 0;
     }
 
     const status = d.status !== undefined ? d.status : row.status;
@@ -386,29 +339,35 @@ async function updatePost(id, body) {
       if (!effectiveDate) d.publishedAt = input.nowUtc();
     }
 
-    const sets = [];
-    const params = [];
+    const patch = {};
     for (const [field, column] of Object.entries(COLUMN_FOR)) {
       if (d[field] === undefined) continue;
-      sets.push(`${column} = ?`);
-      params.push(typeof d[field] === 'boolean' ? (d[field] ? 1 : 0) : d[field]);
+      patch[column] = typeof d[field] === 'boolean' ? (d[field] ? 1 : 0) : d[field];
     }
-    if (sets.length) await conn.execute(`UPDATE posts SET ${sets.join(', ')} WHERE id = ?`, [...params, id]);
-
-    if (d.categoryIds !== undefined) await replaceCategories(conn, id, d.categoryIds);
-    if (d.mediaIds !== undefined) await replaceMedia(conn, id, d.mediaIds);
-    if (d.link !== undefined) await saveLink(conn, id, d.link);
-    if (!sets.length && d.categoryIds === undefined && d.mediaIds === undefined && d.link === undefined) {
+    if (!Object.keys(patch).length && d.categoryIds === undefined && d.mediaIds === undefined && d.link === undefined) {
       throw badRequest('Nothing to update');
     }
+    t.update('posts', row.id, patch); // also refreshes updated_at, as MySQL did for any change
+
+    if (d.categoryIds !== undefined) replaceCategories(t, row.id, d.categoryIds);
+    if (d.mediaIds !== undefined) replaceMedia(t, row.id, d.mediaIds);
+    if (d.link !== undefined) saveLink(t, row.id, d.link);
   });
   return getAdminPost(id);
 }
 
 /** Removes the post and its links. Media records and Google Drive files are never touched. */
 async function deletePost(id) {
-  const rows = await query('DELETE FROM posts WHERE id = ?', [id]);
-  if (!rows.affectedRows) throw new AppError(404, 'Post not found', 'NOT_FOUND');
+  const found = await store.tx((t) => {
+    const row = t.get('posts', id);
+    if (!row) return false;
+    for (const table of ['post_categories', 'post_media', 'external_links']) {
+      for (const r of t.where(table, (x) => x.post_id === row.id)) t.remove(table, r.id);
+    }
+    t.remove('posts', row.id);
+    return true;
+  });
+  if (!found) throw new AppError(404, 'Post not found', 'NOT_FOUND');
 }
 
 async function reorderPosts(items) {
@@ -419,30 +378,20 @@ async function reorderPosts(items) {
     return [it.id, it.displayOrder];
   });
   if (new Set(pairs.map((p) => p[0])).size !== pairs.length) throw badRequest('Each post may appear only once');
-  await withTransaction(async (conn) => {
-    const ids = pairs.map((p) => p[0]);
-    const [found] = await conn.execute(`SELECT id FROM posts WHERE id IN (${ids.map(() => '?').join(',')})`, ids);
-    if (found.length !== ids.length) throw badRequest('One or more posts do not exist');
-    for (const [id, order] of pairs) await conn.execute('UPDATE posts SET display_order = ? WHERE id = ?', [order, id]);
+  await store.tx((t) => {
+    if (pairs.some(([id]) => !t.get('posts', id))) throw badRequest('One or more posts do not exist');
+    for (const [id, order] of pairs) t.update('posts', id, { display_order: order });
   });
   return { updated: pairs.length };
 }
 
 async function getStats() {
-  const [byStatus, byType] = await Promise.all([
-    query('SELECT status, COUNT(*) AS n FROM posts GROUP BY status'),
-    query('SELECT content_type, COUNT(*) AS n FROM posts GROUP BY content_type'),
-  ]);
-  const [counts] = await query(
-    'SELECT (SELECT COUNT(*) FROM categories) AS categories, (SELECT COUNT(*) FROM media_files) AS media'
-  );
+  const posts = store.all('posts');
+  const countBy = (key, values) => Object.fromEntries(values.map((v) => [v, posts.filter((p) => p[key] === v).length]));
   return {
-    posts: {
-      byStatus: Object.fromEntries(STATUSES.map((s) => [s, Number(byStatus.find((r) => r.status === s)?.n || 0)])),
-      byType: Object.fromEntries(TYPES.map((t) => [t, Number(byType.find((r) => r.content_type === t)?.n || 0)])),
-    },
-    categories: Number(counts.categories),
-    mediaFiles: Number(counts.media),
+    posts: { byStatus: countBy('status', STATUSES), byType: countBy('content_type', TYPES) },
+    categories: store.all('categories').length,
+    mediaFiles: store.all('media_files').length,
   };
 }
 

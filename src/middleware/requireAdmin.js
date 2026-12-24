@@ -1,7 +1,7 @@
 'use strict';
 const AppError = require('../utils/AppError');
 const asyncHandler = require('../utils/asyncHandler');
-const { query } = require('../config/db');
+const store = require('../config/store');
 const { verifyToken } = require('../services/auth.service');
 
 /** Protects a route: only a request carrying a valid admin token gets through. */
@@ -22,9 +22,9 @@ module.exports = asyncHandler(async (req, res, next) => {
   }
 
   // The admin must still exist (for example, not replaced by the create-admin script).
-  const rows = await query('SELECT id, username, email FROM admins WHERE id = ?', [payload.sub]);
-  if (!rows[0]) throw new AppError(401, 'Invalid token', 'UNAUTHORIZED');
+  const admin = store.get('admins', payload.sub);
+  if (!admin) throw new AppError(401, 'Invalid token', 'UNAUTHORIZED');
 
-  req.admin = rows[0];
+  req.admin = { id: admin.id, username: admin.username, email: admin.email };
   next();
 });

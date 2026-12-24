@@ -1,24 +1,51 @@
 'use strict';
-const { query } = require('../config/db');
+const store = require('../config/store');
 const AppError = require('../utils/AppError');
 const { mapMedia, mapPostItem, mapCategory } = require('../utils/mappers');
 
-// Every query here reads from v_public_posts / v_public_categories, so drafts,
+// Everything here reads through publicPosts() / publicCategories(), so drafts,
 // archived posts, scheduled posts and inactive categories can never leak.
 
 const POST_TYPES = ['IMAGE', 'VIDEO', 'STORY', 'QUOTE', 'PDF', 'EXTERNAL_LINK', 'AUDIO'];
 
+const time = (d) => (d ? new Date(d).getTime() : 0);
+const byPublishedDesc = (a, b) => time(b.published_at) - time(a.published_at) || b.id - a.id;
 const SORTS = {
-  newest: 'p.published_at DESC, p.id DESC',
-  oldest: 'p.published_at ASC, p.id ASC',
-  custom: 'p.display_order ASC, p.published_at DESC, p.id DESC', // your own ordering from the dashboard
+  newest: byPublishedDesc,
+  oldest: (a, b) => time(a.published_at) - time(b.published_at) || a.id - b.id,
+  custom: (a, b) => (a.display_order || 0) - (b.display_order || 0) || byPublishedDesc(a, b), // your own order from the dashboard
 };
 
-const THUMB_COLS = `t.id AS thumb_id, t.file_type AS thumb_file_type, t.mime_type AS thumb_mime_type,
-  t.file_name AS thumb_file_name, t.description AS thumb_description, t.file_size AS thumb_file_size`;
-const THUMB_JOIN = 'LEFT JOIN media_files t ON t.id = p.thumbnail_media_id';
-const LIST_COLS = `p.id, p.title, p.slug, p.content_type, p.excerpt, p.is_featured, p.published_at,
-  CASE WHEN p.content_type = 'QUOTE' THEN p.content END AS quote_text, ${THUMB_COLS}`;
+/** A media row's columns copied under a prefix, as the old SQL joins returned them. */
+function prefixed(media, prefix) {
+  if (!media) return { [`${prefix}id`]: null };
+  return {
+    [`${prefix}id`]: media.id,
+    [`${prefix}file_type`]: media.file_type,
+    [`${prefix}mime_type`]: media.mime_type,
+    [`${prefix}file_name`]: media.file_name,
+    [`${prefix}description`]: media.description ?? null,
+    [`${prefix}file_size`]: media.file_size ?? null,
+  };
+}
+
+const thumbOf = (post) => prefixed(store.get('media_files', post.thumbnail_media_id), 'thumb_');
+
+/** A post as the list queries returned it: its columns, the quote text, and its thumbnail. */
+function listRow(p) {
+  return { ...p, quote_text: p.content_type === 'QUOTE' ? p.content ?? null : null, ...thumbOf(p) };
+}
+
+function publicPosts() {
+  const now = Date.now();
+  return store.where('posts', (p) => p.status === 'PUBLISHED' && p.published_at && time(p.published_at) <= now);
+}
+
+function publicCategories() {
+  return store.where('categories', (c) => Boolean(c.is_active));
+}
+
+const byCategoryOrder = (a, b) => (a.display_order || 0) - (b.display_order || 0) || String(a.name).localeCompare(String(b.name));
 
 function clampInt(value, fallback, min, max) {
   const n = parseInt(value, 10);
@@ -26,185 +53,124 @@ function clampInt(value, fallback, min, max) {
   return Math.min(max, Math.max(min, n));
 }
 
-/** Adds a `categories` array to each item with a single query. */
-async function attachCategories(items) {
-  if (!items.length) return items;
-  const ids = items.map((i) => i.id);
-  const rows = await query(
-    `SELECT pc.post_id, c.id, c.name, c.slug
-       FROM post_categories pc
-       JOIN v_public_categories c ON c.id = pc.category_id
-      WHERE pc.post_id IN (${ids.map(() => '?').join(',')})
-      ORDER BY c.display_order ASC, c.name ASC`,
-    ids
-  );
-  const byPost = new Map();
-  for (const r of rows) {
-    if (!byPost.has(r.post_id)) byPost.set(r.post_id, []);
-    byPost.get(r.post_id).push({ id: r.id, name: r.name, slug: r.slug });
+/** Adds a `categories` array (active categories only) to each item. */
+function attachCategories(items) {
+  const active = new Map(publicCategories().map((c) => [c.id, c]));
+  for (const item of items) {
+    item.categories = store
+      .where('post_categories', (pc) => pc.post_id === item.id && active.has(pc.category_id))
+      .map((pc) => active.get(pc.category_id))
+      .sort(byCategoryOrder)
+      .map((c) => ({ id: c.id, name: c.name, slug: c.slug }));
   }
-  for (const item of items) item.categories = byPost.get(item.id) || [];
   return items;
 }
 
 /** Only settings whose key starts with site_ or homepage_ are public. Everything else stays private. */
-async function getPublicSettings() {
-  const rows = await query(
-    `SELECT setting_key, setting_value FROM site_settings
-      WHERE LEFT(setting_key, 5) = 'site_' OR LEFT(setting_key, 9) = 'homepage_'`
+function getPublicSettings() {
+  return Object.fromEntries(
+    store
+      .where('site_settings', (s) => s.setting_key.startsWith('site_') || s.setting_key.startsWith('homepage_'))
+      .map((s) => [s.setting_key, s.setting_value ?? null])
   );
-  return Object.fromEntries(rows.map((r) => [r.setting_key, r.setting_value]));
 }
 
 async function listCategories() {
-  const rows = await query(
-    `SELECT c.id, c.name, c.slug, c.description,
-            (SELECT COUNT(*) FROM post_categories pc
-               JOIN v_public_posts p ON p.id = pc.post_id
-              WHERE pc.category_id = c.id) AS post_count,
-            m.id AS cover_id, m.file_type AS cover_file_type, m.mime_type AS cover_mime_type,
-            m.file_name AS cover_file_name, m.description AS cover_description, m.file_size AS cover_file_size
-       FROM v_public_categories c
-       LEFT JOIN media_files m ON m.id = c.cover_media_id
-      ORDER BY c.display_order ASC, c.name ASC`
-  );
-  return rows.map(mapCategory);
+  const visible = new Set(publicPosts().map((p) => p.id));
+  return publicCategories()
+    .sort(byCategoryOrder)
+    .map((c) =>
+      mapCategory({
+        ...c,
+        post_count: store.where('post_categories', (pc) => pc.category_id === c.id && visible.has(pc.post_id)).length,
+        ...prefixed(store.get('media_files', c.cover_media_id), 'cover_'),
+      })
+    );
 }
 
-/** limit and offset are integers validated by the caller, so they are safe to place in the SQL text. */
 async function listPosts({ type, categorySlug, featuredOnly, sort, page, limit }) {
-  const where = [];
-  const params = [];
-  let join = '';
-
+  let posts = publicPosts();
   if (categorySlug) {
-    const cats = await query('SELECT id FROM v_public_categories WHERE slug = ?', [categorySlug]);
-    if (!cats[0]) throw new AppError(404, 'Category not found', 'NOT_FOUND');
-    join = 'JOIN post_categories pc ON pc.post_id = p.id AND pc.category_id = ?';
-    params.push(cats[0].id);
+    const cat = publicCategories().find((c) => c.slug === categorySlug);
+    if (!cat) throw new AppError(404, 'Category not found', 'NOT_FOUND');
+    const inCat = new Set(store.where('post_categories', (pc) => pc.category_id === cat.id).map((pc) => pc.post_id));
+    posts = posts.filter((p) => inCat.has(p.id));
   }
-  if (type) {
-    where.push('p.content_type = ?');
-    params.push(type);
-  }
-  if (featuredOnly) where.push('p.is_featured = 1');
+  if (type) posts = posts.filter((p) => p.content_type === type);
+  if (featuredOnly) posts = posts.filter((p) => p.is_featured);
 
-  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const total = posts.length;
   const offset = (page - 1) * limit;
-
-  const [countRows, rows] = await Promise.all([
-    query(`SELECT COUNT(*) AS total FROM v_public_posts p ${join} ${whereSql}`, params),
-    query(
-      `SELECT ${LIST_COLS}
-         FROM v_public_posts p ${join} ${THUMB_JOIN} ${whereSql}
-        ORDER BY ${SORTS[sort]}
-        LIMIT ${limit} OFFSET ${offset}`,
-      params
-    ),
-  ]);
-
-  const total = Number(countRows[0].total);
-  const items = await attachCategories(rows.map(mapPostItem));
+  const rows = posts.sort(SORTS[sort]).slice(offset, offset + limit).map(listRow);
+  const items = attachCategories(rows.map(mapPostItem));
   return { items, meta: { page, limit, total, totalPages: Math.ceil(total / limit) } };
 }
 
+function mediaOf(postId) {
+  return store
+    .where('post_media', (pm) => pm.post_id === postId)
+    .sort((a, b) => (a.display_order || 0) - (b.display_order || 0) || a.id - b.id)
+    .map((pm) => ({ pm, media: store.get('media_files', pm.media_id) }))
+    .filter((x) => x.media);
+}
+
+function linkOf(postId) {
+  const el = store.find('external_links', (l) => l.post_id === postId);
+  return el
+    ? {
+        url: el.destination_url,
+        title: el.link_title,
+        description: el.link_description || null,
+        thumbnail: mapMedia(prefixed(store.get('media_files', el.thumbnail_media_id), 'thumb_'), 'thumb_'),
+      }
+    : null;
+}
+
 async function getPostBySlug(slug) {
-  const rows = await query(
-    `SELECT p.id, p.title, p.slug, p.content_type, p.excerpt, p.content, p.is_featured,
-            p.published_at, p.updated_at, ${THUMB_COLS}
-       FROM v_public_posts p ${THUMB_JOIN}
-      WHERE p.slug = ? LIMIT 1`,
-    [slug]
-  );
-  const row = rows[0];
+  const row = publicPosts().find((p) => p.slug === slug);
   // A draft, archived, scheduled or unknown slug all give the same answer.
   if (!row) throw new AppError(404, 'Post not found', 'NOT_FOUND');
 
-  const [mediaRows, linkRows] = await Promise.all([
-    query(
-      `SELECT m.id, m.file_type, m.mime_type, m.file_name, m.description, m.file_size
-         FROM post_media pm JOIN media_files m ON m.id = pm.media_id
-        WHERE pm.post_id = ?
-        ORDER BY pm.display_order ASC, pm.id ASC`,
-      [row.id]
-    ),
-    query(
-      `SELECT el.destination_url, el.link_title, el.link_description,
-              t.id AS thumb_id, t.file_type AS thumb_file_type, t.mime_type AS thumb_mime_type,
-              t.file_name AS thumb_file_name, t.description AS thumb_description, t.file_size AS thumb_file_size
-         FROM external_links el
-         LEFT JOIN media_files t ON t.id = el.thumbnail_media_id
-        WHERE el.post_id = ?`,
-      [row.id]
-    ),
-  ]);
-
-  const post = mapPostItem(row);
-  post.content = row.content;
-  if (row.content_type === 'QUOTE') post.quote = row.content; // same field name as in lists
+  const post = mapPostItem(listRow(row));
+  const content = row.content ?? null;
+  post.content = content;
+  if (row.content_type === 'QUOTE') post.quote = content; // same field name as in lists
   // Stories are written in Markdown; quotes are plain text.
-  post.contentFormat = row.content === null ? null : row.content_type === 'STORY' ? 'markdown' : 'text';
+  post.contentFormat = content === null ? null : row.content_type === 'STORY' ? 'markdown' : 'text';
   post.updatedAt = row.updated_at;
-  post.media = mediaRows.map((m) => mapMedia(m));
-  post.link = linkRows[0]
-    ? {
-        url: linkRows[0].destination_url,
-        title: linkRows[0].link_title,
-        description: linkRows[0].link_description || null,
-        thumbnail: mapMedia(linkRows[0], 'thumb_'),
-      }
-    : null;
-
-  await attachCategories([post]);
+  post.media = mediaOf(row.id).map(({ media }) => mapMedia(media));
+  post.link = linkOf(row.id);
+  attachCategories([post]);
   return post;
 }
 
 async function getHome() {
-  const settings = await getPublicSettings();
+  const settings = getPublicSettings();
   const count = (key, fallback) => clampInt(settings[key], fallback, 1, 20);
+  const posts = publicPosts();
+  const section = (pred, sort, limit) => posts.filter(pred).sort(sort).slice(0, limit).map(listRow).map(mapPostItem);
 
-  const section = async (whereSql, orderSql, limit) =>
-    (
-      await query(
-        `SELECT ${LIST_COLS} FROM v_public_posts p ${THUMB_JOIN}
-          WHERE ${whereSql} ORDER BY ${orderSql} LIMIT ${limit}`
-      )
-    ).map(mapPostItem);
-
-  const carouselLimit = count('homepage_carousel_count', 6);
-
-  const [carouselRows, categories, quotes, stories, videos, documents, featured] = await Promise.all([
-    query(
-      `SELECT p.id AS post_id, p.title AS post_title, p.slug AS post_slug,
-              m.id, m.file_type, m.mime_type, m.file_name, m.description, m.file_size
-         FROM v_public_posts p
-         JOIN post_media pm ON pm.post_id = p.id
-         JOIN media_files m ON m.id = pm.media_id AND m.file_type = 'IMAGE'
-        WHERE p.content_type = 'IMAGE' AND p.is_featured = 1
-        ORDER BY p.display_order ASC, p.published_at DESC, p.id DESC, pm.display_order ASC
-        LIMIT ${carouselLimit}`
-    ),
-    listCategories(),
-    section("p.content_type = 'QUOTE' AND p.is_featured = 1", SORTS.custom, count('homepage_featured_quotes', 3)),
-    section("p.content_type = 'STORY'", SORTS.newest, count('homepage_latest_stories', 3)),
-    section("p.content_type = 'VIDEO'", SORTS.newest, count('homepage_latest_videos', 4)),
-    section("p.content_type = 'PDF' AND p.is_featured = 1", SORTS.custom, count('homepage_featured_docs', 3)),
-    section("p.is_featured = 1 AND p.content_type NOT IN ('QUOTE', 'PDF')", SORTS.custom, 6),
-  ]);
+  // Featured photo posts, one entry per attached image, in your custom order.
+  const carousel = [];
+  for (const p of posts.filter((x) => x.content_type === 'IMAGE' && x.is_featured).sort(SORTS.custom)) {
+    for (const { media } of mediaOf(p.id)) {
+      if (media.file_type === 'IMAGE') carousel.push({ post: { id: p.id, title: p.title, slug: p.slug }, image: mapMedia(media) });
+    }
+  }
 
   return {
     settings,
-    carousel: carouselRows.map((r) => ({
-      post: { id: r.post_id, title: r.post_title, slug: r.post_slug },
-      image: mapMedia(r),
-    })),
-    categories,
-    quotes,
-    stories,
-    videos,
-    documents,
-    featured,
+    carousel: carousel.slice(0, count('homepage_carousel_count', 6)),
+    categories: await listCategories(),
+    quotes: section((p) => p.content_type === 'QUOTE' && p.is_featured, SORTS.custom, count('homepage_featured_quotes', 3)),
+    stories: section((p) => p.content_type === 'STORY', SORTS.newest, count('homepage_latest_stories', 3)),
+    videos: section((p) => p.content_type === 'VIDEO', SORTS.newest, count('homepage_latest_videos', 4)),
+    documents: section((p) => p.content_type === 'PDF' && p.is_featured, SORTS.custom, count('homepage_featured_docs', 3)),
+    featured: section((p) => p.is_featured && !['QUOTE', 'PDF'].includes(p.content_type), SORTS.custom, 6),
   };
 }
 
-module.exports = { THUMB_COLS, POST_TYPES, SORTS, listCategories, listPosts, getPostBySlug, getHome };
+module.exports = {
+  POST_TYPES, SORTS, prefixed, listRow, publicPosts, mediaOf, linkOf,
+  listCategories, listPosts, getPostBySlug, getHome,
+};

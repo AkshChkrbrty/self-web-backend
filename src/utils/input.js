@@ -115,12 +115,13 @@ function slugify(text) {
 }
 
 /** Returns base, or base-2, base-3 ... whichever is free. table must be 'posts' or 'categories'. */
-async function uniqueSlug(conn, table, base) {
+/** First free slug among base, base-2, base-3... t is a store transaction. */
+function uniqueSlug(t, table, base) {
   if (table !== 'posts' && table !== 'categories') throw new Error('Unsupported table');
+  const taken = new Set(t.all(table).map((r) => r.slug));
   for (let n = 1; n < 1000; n += 1) {
     const candidate = n === 1 ? base : `${base}-${n}`;
-    const [rows] = await conn.execute(`SELECT 1 FROM ${table} WHERE slug = ? LIMIT 1`, [candidate]);
-    if (!rows.length) return candidate;
+    if (!taken.has(candidate)) return candidate;
   }
   throw new AppError(409, 'Could not generate a unique slug, please provide one', 'CONFLICT');
 }

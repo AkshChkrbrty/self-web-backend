@@ -1,14 +1,14 @@
 'use strict';
 const env = require('./config/env');
-const { pool, checkConnection } = require('./config/db');
+const store = require('./config/store');
 const app = require('./app');
 
 async function start() {
   try {
-    await checkConnection();
-    console.log(`Database connected (${env.db.database})`);
+    await store.load();
+    console.log(`Firestore connected: ${store.TABLES.map((t) => `${store.all(t).length} ${t}`).join(', ')}`);
   } catch (err) {
-    console.error('Could not connect to MySQL. Check your .env settings.\n', err.message);
+    console.error('Could not load data from Firestore. Check FIREBASE_SERVICE_ACCOUNT.\n', err.message);
     process.exit(1);
   }
 
@@ -21,10 +21,7 @@ async function start() {
 
   const shutdown = (signal) => {
     console.log(`${signal} received, shutting down...`);
-    server.close(async () => {
-      await pool.end();
-      process.exit(0);
-    });
+    server.close(() => process.exit(0));
     setTimeout(() => process.exit(1), 10000).unref();
   };
   process.on('SIGINT', () => shutdown('SIGINT'));

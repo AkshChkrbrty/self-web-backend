@@ -7,7 +7,7 @@
  * Add --yes to skip the confirmation question.
  */
 const readline = require('readline');
-const { query, pool } = require('../src/config/db');
+const store = require('../src/config/store');
 const { hashPassword } = require('../src/services/auth.service');
 const { isValidUsername, isValidEmail, passwordProblem } = require('../src/utils/validators');
 
@@ -29,6 +29,7 @@ function ask(question, { hidden = false } = {}) {
 
 async function main() {
   const skipConfirm = process.argv.includes('--yes');
+  await store.load();
   console.log('\nCreate the admin account for World of Akash\n');
 
   const username = process.env.ADMIN_USERNAME || (await ask('Username (3-50 letters, numbers, . _ -): ')).trim();
@@ -46,7 +47,7 @@ async function main() {
   const problem = passwordProblem(password, username);
   if (problem) throw new Error(problem);
 
-  const existing = await query('SELECT id, username FROM admins WHERE singleton_guard = 1');
+  const existing = store.all('admins');
   if (existing[0]) {
     if (!skipConfirm) {
       const answer = await ask(`An admin ("${existing[0].username}") already exists and will be replaced. Continue? (yes/no): `);
@@ -55,14 +56,15 @@ async function main() {
         return;
       }
     }
-    await query('UPDATE admins SET username = ?, email = ?, password_hash = ? WHERE id = ?', [
-      username, email, await hashPassword(password), existing[0].id,
-    ]);
+    const hash = await hashPassword(password);
+    await store.tx((t) => {
+      t.update('admins', existing[0].id, { username, email, password_hash: hash });
+      for (const extra of existing.slice(1)) t.remove('admins', extra.id); // only one admin is allowed
+    });
     console.log(`\nAdmin account updated: ${username}`);
   } else {
-    await query('INSERT INTO admins (username, email, password_hash) VALUES (?, ?, ?)', [
-      username, email, await hashPassword(password),
-    ]);
+    const hash = await hashPassword(password);
+    await store.tx((t) => t.insert('admins', { username, email, password_hash: hash, singleton_guard: 1 }));
     console.log(`\nAdmin account created: ${username}`);
   }
 }
@@ -72,4 +74,4 @@ main()
     console.error(`\nFailed: ${err.message}`);
     process.exitCode = 1;
   })
-  .finally(() => pool.end());
+  .finally(() => process.exit());

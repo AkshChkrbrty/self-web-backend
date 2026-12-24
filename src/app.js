@@ -12,6 +12,7 @@ const notFound = require('./middleware/notFound');
 const errorHandler = require('./middleware/errorHandler');
 const { getPostBySlug } = require('./services/public.service');
 const { isValidSlug } = require('./utils/validators');
+const store = require('./config/store');
 
 const app = express();
 
@@ -44,6 +45,8 @@ const apiLimiter = rateLimit({
 });
 // File streaming has its own, higher limit inside media.routes.js
 app.use('/api', (req, res, next) => (req.path.startsWith('/media') ? next() : apiLimiter(req, res, next)));
+// Picks up changes made by scripts on another machine (checked at most once a minute).
+app.use((req, res, next) => store.refreshIfStale().then(() => next(), next));
 app.use('/api', require('./routes/social.routes'));
 app.use('/api', routes);
 

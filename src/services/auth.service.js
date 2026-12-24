@@ -2,7 +2,7 @@
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const env = require('../config/env');
-const { query } = require('../config/db');
+const store = require('../config/store');
 
 const BCRYPT_ROUNDS = 12;
 const JWT_ISSUER = 'world-of-akash';
@@ -16,11 +16,9 @@ function hashPassword(password) {
 }
 
 async function findAdminByLogin(login) {
-  const rows = await query(
-    'SELECT id, username, email, password_hash FROM admins WHERE username = ? OR email = ? LIMIT 1',
-    [login, login]
-  );
-  return rows[0] || null;
+  // MySQL compared these case-insensitively; keep that.
+  const l = String(login).toLowerCase();
+  return store.find('admins', (a) => String(a.username).toLowerCase() === l || String(a.email).toLowerCase() === l);
 }
 
 /** Returns the admin row if the credentials are right, otherwise null. */

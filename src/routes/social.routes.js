@@ -2,7 +2,8 @@
 const router = require('express').Router();
 const rateLimit = require('express-rate-limit');
 
-const { query } = require('../config/db');
+const store = require('../config/store');
+const { publicPosts } = require('../services/public.service');
 const requireAdmin = require('../middleware/requireAdmin');
 const { isValidSlug } = require('../utils/validators');
 
@@ -17,44 +18,38 @@ const fail = (res, status, code, message) =>
   res.status(status).json({ success: false, error: { code, message } });
 
 // Only published posts can be liked or commented on.
-// Asks the database directly: an HTTP call to this same server would make every
-// visitor share one rate-limit bucket (they would all come from 127.0.0.1).
-const published = wrap(async (req, res, next) => {
+const published = (req, res, next) => {
   const { slug } = req.params;
-  const rows = isValidSlug(slug)
-    ? await query('SELECT 1 FROM v_public_posts WHERE slug = ? LIMIT 1', [slug])
-    : [];
-  if (!rows.length) return fail(res, 404, 'NOT_FOUND', 'Post not found');
-  next();
-});
-
-const likes = async (slug) => {
-  const rows = await query('SELECT total FROM post_likes WHERE slug = ?', [slug]);
-  return { count: rows.length ? rows[0].total : 0 };
+  if (!isValidSlug(slug) || !publicPosts().some((p) => p.slug === slug)) {
+    return fail(res, 404, 'NOT_FOUND', 'Post not found');
+  }
+  return next();
 };
 
-router.get('/public/posts/:slug/like', published, wrap(async (req, res) => {
-  res.json({ success: true, data: await likes(req.params.slug) });
-}));
+const likes = (slug) => ({ count: store.get('post_likes', slug)?.total || 0 });
+
+router.get('/public/posts/:slug/like', published, (req, res) => {
+  res.json({ success: true, data: likes(req.params.slug) });
+});
 
 router.post('/public/posts/:slug/like', limit(60), published, wrap(async (req, res) => {
   const { slug } = req.params;
-  if (req.body.liked === true) {
-    // PostgreSQL: ON CONFLICT (slug) DO UPDATE SET total = post_likes.total + 1
-    await query('INSERT INTO post_likes (slug, total) VALUES (?, 1) ON DUPLICATE KEY UPDATE total = total + 1', [slug]);
-  } else {
-    await query('UPDATE post_likes SET total = total - 1 WHERE slug = ? AND total > 0', [slug]);
-  }
-  res.json({ success: true, data: await likes(slug) });
+  await store.tx((t) => {
+    const total = t.get('post_likes', slug)?.total || 0;
+    const next = req.body.liked === true ? total + 1 : Math.max(0, total - 1);
+    if (next !== total) t.put('post_likes', { id: slug, total: next });
+  });
+  res.json({ success: true, data: likes(slug) });
 }));
 
-router.get('/public/posts/:slug/comments', published, wrap(async (req, res) => {
-  const rows = await query(
-    'SELECT id, name, body AS text, created_at FROM comments WHERE slug = ? ORDER BY id DESC LIMIT 100',
-    [req.params.slug],
-  );
+router.get('/public/posts/:slug/comments', published, (req, res) => {
+  const rows = store
+    .where('comments', (c) => c.slug === req.params.slug)
+    .sort((a, b) => b.id - a.id)
+    .slice(0, 100)
+    .map((c) => ({ id: c.id, name: c.name || '', text: c.body, created_at: c.created_at }));
   res.json({ success: true, data: rows });
-}));
+});
 
 router.post('/public/posts/:slug/comments', limit(10), published, wrap(async (req, res) => {
   const name = String(req.body.name || '').trim();
@@ -62,12 +57,12 @@ router.post('/public/posts/:slug/comments', limit(10), published, wrap(async (re
   if (!text || text.length > 500 || name.length > 40) {
     return fail(res, 400, 'VALIDATION_ERROR', 'Comment: 1 to 500 characters. Name: up to 40.');
   }
-  await query('INSERT INTO comments (slug, name, body) VALUES (?, ?, ?)', [req.params.slug, name, text]);
-  res.status(201).json({ success: true, data: null });
+  await store.tx((t) => t.insert('comments', { slug: req.params.slug, name, body: text }));
+  return res.status(201).json({ success: true, data: null });
 }));
 
 router.delete('/admin/comments/:id', requireAdmin, wrap(async (req, res) => {
-  await query('DELETE FROM comments WHERE id = ?', [req.params.id]);
+  await store.tx((t) => t.remove('comments', req.params.id));
   res.json({ success: true, data: null });
 }));
 

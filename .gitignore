@@ -4,3 +4,7 @@ node_modules/
 
 .env.*
 !.env.example
+
+# Firebase service-account keys
+*firebase*key*.json
+*-firebase-adminsdk-*.json
